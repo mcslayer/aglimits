@@ -1,0 +1,690 @@
+#!/usr/bin/python3 -I
+"""aglimits: Claude Code and Codex usage limits (5-hour and weekly) in agterm's title bar.
+
+agterm's Custom commands title-bar button lists the custom commands of keymap.conf in a popover.
+aglimits keeps three of them there: a title, and one per agent whose NAME is its limits, renamed
+when they change. Running any of them, or the chord, opens the details in a HUD panel.
+
+Both sources are local and need no credentials; nothing here talks to the network:
+
+  Claude Code  the `rate_limits` object Claude Code passes its status line command on stdin
+  Codex        the `rate_limits` of the latest `token_count` event in ~/.codex/sessions
+
+The numbers are therefore as fresh as the last answer each agent got on this machine. A window
+whose reset time has passed is shown as full, since nothing was recorded against the new one.
+
+Commands:
+  show         print both agents' limits (the default)
+  hud          show the limits and their reset times in an agterm HUD panel over the session
+  statusline   Claude Code status line command: record Claude's limits, print nothing
+  hook         `on status` hook for agterm's hooks.conf: a throttled sync
+  sync         rename the popover rows after the current limits
+  install      copy this script next to agterm's config and wire the three entry points
+  uninstall    undo install
+"""
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime
+
+HOME = os.path.expanduser("~")
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "aglimits")
+CLAUDE_FILE = os.path.join(CACHE_DIR, "claude.json")
+CODEX_FILE = os.path.join(CACHE_DIR, "codex.json")
+SYNC_FILE = os.path.join(CACHE_DIR, "sync.json")
+
+CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+CLAUDE_SETTINGS = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"), "settings.json")
+AGTERM_CONF = os.path.join(HOME, ".config", "agterm")
+INSTALL_DIR = os.path.join(AGTERM_CONF, "aglimits")
+INSTALLED = os.path.join(INSTALL_DIR, "aglimits")
+BUNDLED_AGTERMCTL = "/Applications/agterm.app/Contents/MacOS/agtermctl"
+
+SLOTS = (("five_hour", 300), ("seven_day", 10080))
+# key, name, and the name as a popover row label: the popover's font is proportional and "Codex"
+# is one space narrower than "Claude", so its extra space lines the columns up
+NAMES = (("claude", "Claude", "Claude    "), ("codex", "Codex", "Codex     "))
+CHORD = "cmd+shift+u"
+HUD_SECONDS = 12
+ACTIVE_THROTTLE = 15  # seconds between syncs caused by `active` status events, one per tool call
+
+
+# ---------------------------------------------------------------- storage
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_text(path, text):
+    """Replace PATH atomically, keeping the mode of an existing file; a new one is private."""
+    path = os.path.realpath(path)  # write through a symlinked dotfile instead of replacing the link
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".aglimits-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_json(path, data, indent=None):
+    write_text(path, json.dumps(data, indent=indent, ensure_ascii=False) + ("\n" if indent else ""))
+
+
+@contextmanager
+def locked(name):
+    """Serialize read-modify-write of one cache file across the processes agents start at once."""
+    os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(CACHE_DIR, name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------- limit windows
+
+
+def num(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return value
+
+
+def window(used, resets_at, minutes, seen_at):
+    """One limit window as stored, or None when the source numbers are not usable."""
+    used, resets_at = num(used), num(resets_at)
+    if used is None or resets_at is None:
+        return None
+    if abs(resets_at - seen_at) > 40 * 86400:  # not an epoch-seconds reset of a 5-hour or weekly window
+        return None
+    return {"used": min(100.0, max(0.0, float(used))), "resets_at": int(resets_at), "minutes": int(minutes)}
+
+
+def valid(win):
+    return (
+        isinstance(win, dict)
+        and num(win.get("used")) is not None
+        and num(win.get("resets_at")) is not None
+        and num(win.get("minutes")) is not None
+    )
+
+
+def label(minutes):
+    minutes = int(minutes)
+    if minutes == 10080:
+        return "7d"
+    if minutes >= 1440 and minutes % 1440 == 0:
+        return "%dd" % (minutes // 1440)
+    if minutes >= 60 and minutes % 60 == 0:
+        return "%dh" % (minutes // 60)
+    return "%dm" % minutes
+
+
+def view(win, now):
+    """What to show for a stored window: percent left, and its reset while that is still ahead."""
+    if not valid(win):
+        return None
+    over = win["resets_at"] <= now
+    left = 100.0 if over else 100.0 - min(100.0, max(0.0, win["used"]))
+    pct = int(round(left))
+    if pct == 0 and left > 0:
+        pct = 1
+    if pct == 100 and left < 100:
+        pct = 99
+    return {"label": label(win["minutes"]), "left": pct, "resets_at": None if over else int(win["resets_at"])}
+
+
+# ---------------------------------------------------------------- Claude Code
+
+
+def measured_at(payload, known, api_ms, now):
+    """When the limits in a status line payload were measured, as closely as it can be told.
+
+    The payload carries no time, and every open Claude Code session re-reports the numbers of ITS
+    last answer: an idle one repeats old ones, which can be HIGHER than the truth, since a limit
+    drops inside one window when the provider resets it or the plan changes. So the reports are
+    ordered by time, never by size. API time that grew since the session's last report means an
+    answer arrived in between: measured now. Unchanged API time is the same reading as before. A
+    session seen for the first time is dated by its transcript, last written about when its last
+    answer came.
+    """
+    known_ms, known_at = known if isinstance(known, list) and len(known) == 2 else (None, None)
+    if api_ms is not None and num(known_ms) is not None and num(known_at) is not None:
+        if api_ms > known_ms:
+            return now
+        if api_ms == known_ms:
+            return known_at
+    path = payload.get("transcript_path")
+    try:
+        return min(now, os.stat(path).st_mtime) if isinstance(path, str) and path else 0
+    except OSError:
+        return 0
+
+
+def capture_claude(payload, now):
+    """Fold one status line payload into the Claude snapshot. True when the limits changed."""
+    limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+    if not isinstance(limits, dict):
+        return False
+    seen = {}
+    for slot, minutes in SLOTS:
+        raw = limits.get(slot)
+        if isinstance(raw, dict):
+            win = window(raw.get("used_percentage"), raw.get("resets_at"), minutes, now)
+            if win:
+                seen[slot] = win
+    if not seen:
+        return False
+
+    session = payload.get("session_id")
+    session = session if isinstance(session, str) and 0 < len(session) <= 80 else None
+    cost = payload.get("cost")
+    api_ms = num(cost.get("total_api_duration_ms")) if isinstance(cost, dict) else None
+
+    with locked("claude"):
+        snap = read_json(CLAUDE_FILE) or {}
+        windows = snap.get("windows") if isinstance(snap.get("windows"), dict) else {}
+        sessions = dict(snap["sessions"]) if isinstance(snap.get("sessions"), dict) else {}
+        as_of = measured_at(payload, sessions.get(session) if session else None, api_ms, now)
+        merged, changed = dict(windows), False
+        for slot, win in seen.items():
+            old = windows.get(slot)
+            if valid(old) and as_of <= (num(old.get("as_of")) or 0):
+                continue  # a later measurement is already recorded
+            merged[slot] = dict(win, as_of=as_of)
+            changed = changed or not valid(old) or (old["used"], old["resets_at"]) != (win["used"], win["resets_at"])
+        if session and api_ms is not None:
+            sessions.pop(session, None)
+            sessions[session] = [api_ms, as_of]
+            for stale in list(sessions)[:-64]:
+                del sessions[stale]
+        result = {"windows": merged, "sessions": sessions}
+        if result != snap:
+            write_json(CLAUDE_FILE, result)
+    return changed
+
+
+def load_claude():
+    snap = read_json(CLAUDE_FILE)
+    if not snap or not isinstance(snap.get("windows"), dict):
+        return None
+    times = [num(w.get("as_of")) or 0 for w in snap["windows"].values() if valid(w)]
+    return {"updated_at": max(times) if times and max(times) > 0 else None, "windows": snap["windows"], "plan": ""}
+
+
+# ---------------------------------------------------------------- Codex
+
+
+def iso_seconds(text):
+    if not isinstance(text, str):
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_codex_event(line, fallback_ts):
+    """The limits carried by one rollout line, or None when it is not a usable token_count event."""
+    if len(line) > 65536:  # a token_count event is under 2 KB; a longer line is conversation content
+        return None
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or event.get("type") != "event_msg":
+        return None
+    payload = event.get("payload")
+    if not isinstance(payload, dict) or payload.get("type") != "token_count":
+        return None
+    limits = payload.get("rate_limits")
+    if not isinstance(limits, dict):
+        return None
+    seen_at = iso_seconds(event.get("timestamp")) or fallback_ts
+    windows = {}
+    for position, key in enumerate(("primary", "secondary")):
+        raw = limits.get(key)
+        if not isinstance(raw, dict):
+            continue
+        minutes = num(raw.get("window_minutes")) or 0
+        resets_at = num(raw.get("resets_at"))
+        if resets_at is None and num(raw.get("resets_in_seconds")) is not None:
+            resets_at = seen_at + raw["resets_in_seconds"]
+        # the window's length says which limit it is; position only when the length is missing
+        if minutes > 0:
+            slot = "five_hour" if minutes <= 720 else "seven_day"
+        else:
+            slot, minutes = SLOTS[position]
+        win = window(raw.get("used_percent"), resets_at, minutes, seen_at)
+        if win and slot not in windows:
+            windows[slot] = win
+    if not windows:
+        return None
+    plan = limits.get("plan_type")
+    plan = plan if isinstance(plan, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,24}", plan) else ""
+    return {
+        "updated_at": int(seen_at),
+        "windows": windows,
+        "plan": plan,
+        "main": limits.get("limit_id") in (None, "codex"),
+    }
+
+
+def scan_rollout(path, fallback_ts, chunk=262144, budget=8 * 1048576):
+    """The last limits event of a rollout file, read backwards from its end.
+
+    The account-wide `codex` limit is preferred over a model-scoped one written after it.
+    """
+    other = None
+    try:
+        with open(path, "rb") as f:
+            position = f.seek(0, os.SEEK_END)
+            size, carry = position, b""
+            while position > 0 and size - position < budget:
+                step = min(chunk, position)
+                position -= step
+                f.seek(position)
+                lines = (f.read(step) + carry).split(b"\n")
+                carry = lines.pop(0) if position > 0 else b""  # a line cut by the chunk edge
+                for line in reversed(lines):
+                    if b'"rate_limits"' not in line:
+                        continue
+                    snap = parse_codex_event(line, fallback_ts)
+                    if snap and snap["main"]:
+                        return snap
+                    other = other or snap
+    except OSError:
+        pass
+    return other
+
+
+def find_rollouts(limit=4):
+    found = []
+    for directory, _dirs, files in os.walk(os.path.join(CODEX_HOME, "sessions")):
+        for name in files:
+            if name.startswith("rollout-") and name.endswith(".jsonl"):
+                path = os.path.join(directory, name)
+                try:
+                    info = os.stat(path)
+                except OSError:
+                    continue
+                found.append((info.st_mtime_ns, info.st_size, path))
+    found.sort(reverse=True)
+    return found[:limit]
+
+
+def load_codex():
+    cached = read_json(CODEX_FILE) or {}
+    known = cached.get("snap") if isinstance(cached.get("snap"), dict) else None
+    files = find_rollouts()
+    if not files:
+        return known
+    signature = list(files[0])
+    if cached.get("signature") == signature:
+        return known
+    best = None
+    for mtime_ns, _size, path in files:
+        if best and mtime_ns / 1e9 < best["updated_at"]:
+            break  # written before the event already found, so it cannot hold a later one
+        snap = scan_rollout(path, mtime_ns / 1e9)
+        if snap and (best is None or snap["updated_at"] > best["updated_at"]):
+            best = snap
+    best = best or known  # the newest sessions carry no limits yet: keep the last known
+    try:
+        write_json(CODEX_FILE, {"signature": signature, "snap": best})
+    except OSError:
+        pass
+    return best
+
+
+# ---------------------------------------------------------------- what to show
+
+
+def providers(now):
+    """[{key, name, row, views, updated_at, plan}] for each agent that has limits recorded."""
+    out = []
+    for (key, name, row), snap in zip(NAMES, (load_claude(), load_codex())):
+        if not snap or not isinstance(snap.get("windows"), dict):
+            continue
+        views = [v for v in (view(snap["windows"].get(slot), now) for slot, _ in SLOTS) if v]
+        if views:
+            out.append({
+                "key": key, "name": name, "row": row, "views": views,
+                "updated_at": num(snap.get("updated_at")), "plan": snap.get("plan") or "",
+            })
+    return out
+
+
+def tone(left):
+    """Color name for a limit that is running out; None while there is room."""
+    return "red" if left <= 5 else "orange" if left <= 15 else "yellow" if left <= 30 else None
+
+
+def clock(ts, now, short=False):
+    """A reset as wall-clock time: the hour when it is within a day, the weekday otherwise."""
+    local = time.localtime(ts)
+    if ts - now < 20 * 3600:
+        return time.strftime("%H:%M", local)
+    return time.strftime("%a" if short else "%a %H:%M", local)
+
+
+def span(seconds):
+    minutes = max(0, int(seconds)) // 60
+    if minutes < 60:
+        return "%dm" % minutes
+    if minutes < 1440:
+        return "%dh%02dm" % (minutes // 60, minutes % 60)
+    return "%dd%dh" % (minutes // 1440, minutes % 1440 // 60)
+
+
+def ago(ts, now):
+    return "time unknown" if ts is None else "just now" if now - ts < 60 else span(now - ts) + " ago"
+
+
+# -- title bar
+
+
+def toolbar_commands(shown, now):
+    """The keymap.conf lines to keep: a title carrying the chord, then one short row per agent.
+
+    A row has no chord of its own: the popover prints it beside the name and cuts the name to fit.
+    Reset times stay in the HUD every row opens, except for a limit that is running out.
+    """
+    run = shlex.quote(INSTALLED) + " hud"
+    if not shown:
+        return ['command "Agent limits" %s %s' % (CHORD, run)]
+    lines = ['command "Limits left" %s %s' % (CHORD, run)]
+    for p in shown:
+        cells = []
+        for v in p["views"]:
+            cell = "%s %d%%" % ("week" if v["label"] == "7d" else v["label"], v["left"])
+            if tone(v["left"]) and v["resets_at"]:
+                cell += " ↻ " + clock(v["resets_at"], now, short=True)
+            cells.append(cell)
+        lines.append('command "%s%s" %s' % (p["row"], "    ".join(cells), run))
+    return lines
+
+
+# -- terminal output
+
+
+ANSI = {"red": "31", "orange": "38;5;208", "yellow": "33", "dim": "2", "bold": "1"}
+
+
+def paint(text, style, color):
+    return "\033[%sm%s\033[0m" % (ANSI[style], text) if color and style else text
+
+
+def table(shown, now, color):
+    if not shown:
+        return "No limits recorded yet. Send one message in Claude Code and in Codex, then run this again."
+    rows = []
+    for p in shown:
+        for index, v in enumerate(p["views"]):
+            filled = int(round(v["left"] / 10.0))
+            bar = paint("█" * filled, tone(v["left"]), color) + paint("░" * (10 - filled), "dim", color)
+            if v["resets_at"]:
+                reset = "resets %s (in %s)" % (clock(v["resets_at"], now), span(v["resets_at"] - now))
+            else:
+                reset = "window reset since the last reading"
+            rows.append("%-7s %3s  %s %s  %s" % (
+                p["name"] if index == 0 else "", v["label"], bar,
+                paint("%3d%% left" % v["left"], tone(v["left"]) or "bold", color), paint(reset, "dim", color),
+            ))
+    notes = ["%s %s%s" % (p["name"], ago(p["updated_at"], now), " (%s)" % p["plan"] if p["plan"] else "")
+             for p in shown]
+    rows.append(paint("read: " + " · ".join(notes), "dim", color))
+    return "\n".join(rows)
+
+
+def hud_markdown(shown, now):
+    if not shown:
+        return "**Agent limits**\n\nNothing recorded yet: send one message in Claude Code and in Codex."
+    rows = ["**Agent limits**", "", "| | left | resets | read |", "|---|---|---|---|"]
+    for p in shown:
+        for index, v in enumerate(p["views"]):
+            reset = "%s, in %s" % (clock(v["resets_at"], now), span(v["resets_at"] - now)) if v["resets_at"] else "reset"
+            rows.append("| %s | %s **%d%%** | %s | %s |" % (
+                p["name"] if index == 0 else "", v["label"], v["left"], reset,
+                ago(p["updated_at"], now) if index == 0 else "",
+            ))
+    return "\n".join(rows)
+
+
+# ---------------------------------------------------------------- agterm
+
+
+def agtermctl(*args, timeout=4):
+    """Run one agtermctl command; its stdout, or None when agterm is not reachable or refused."""
+    exe = os.environ.get("AGTERMCTL") or (BUNDLED_AGTERMCTL if os.access(BUNDLED_AGTERMCTL, os.X_OK) else None)
+    exe = exe or shutil.which("agtermctl")
+    if not exe:
+        return None
+    command = [exe] + list(args)
+    socket = os.environ.get("AGT_SOCKET") or os.environ.get("AGTERM_SOCKET")
+    if socket:
+        command += ["--socket", socket]  # a subcommand option, so it goes after the subcommand
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
+
+
+def sync():
+    """Rename the popover rows after the current limits; a keymap.conf install did not wire is left alone."""
+    now = time.time()
+    with locked("sync"):
+        if edit_conf(KEYMAP_CONF, toolbar_commands(providers(now), now), only_wired=True):
+            agtermctl("keymap", "reload")
+        write_json(SYNC_FILE, {"synced_at": now})
+
+
+def sync_detached():
+    """Start a sync that outlives this process: Claude Code kills a status line run it supersedes."""
+    try:
+        subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "sync"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_show(_args):
+    now = time.time()
+    print(table(providers(now), now, sys.stdout.isatty() and not os.environ.get("NO_COLOR")))
+
+
+def cmd_statusline(_args):
+    """Claude Code runs this as its status line: the one place Claude's limits can be read from."""
+    try:
+        payload = json.loads(sys.stdin.read(1048576))
+    except ValueError:
+        payload = None
+    try:
+        changed = capture_claude(payload, time.time())
+    except OSError:
+        changed = False
+    if changed:
+        sync_detached()
+
+
+def cmd_hook(_args):
+    if os.environ.get("AGT_EVENT_STATUS") == "active":
+        synced_at = num((read_json(SYNC_FILE) or {}).get("synced_at")) or 0
+        if 0 <= time.time() - synced_at < ACTIVE_THROTTLE:
+            return
+    sync()
+
+
+def cmd_hud(_args):
+    now = time.time()
+    command = ["session", "hud", "open", hud_markdown(providers(now), now), "--markdown",
+               "--position", "top-right", "--hide-after", str(HUD_SECONDS)]
+    session = os.environ.get("AGT_SESSION_ID") or os.environ.get("AGTERM_SESSION_ID")
+    if session:
+        command += ["--target", session]
+    if os.environ.get("AGT_WINDOW_ID"):
+        command += ["--window", os.environ["AGT_WINDOW_ID"]]
+    if agtermctl(*command) is None:
+        sys.exit("aglimits: could not open the HUD (is agterm running, and the session's overlay slot free?)")
+
+
+# -- install: the entry points are lines in three config files, each marked so that
+#    uninstall, and every later rewrite, touches exactly its own
+
+
+MARK = "# aglimits"
+HOOKS_CONF = os.path.join(AGTERM_CONF, "hooks.conf")
+KEYMAP_CONF = os.path.join(AGTERM_CONF, "keymap.conf")
+
+
+def backup(path):
+    """Keep the file as it was before aglimits first touched it."""
+    saved = path + ".aglimits.bak"
+    if os.path.exists(path) and not os.path.exists(saved):
+        shutil.copy2(path, saved)
+
+
+def edit_conf(path, lines, only_wired=False, dry=False):
+    """Make LINES the marked lines of an agterm conf file, where the old ones stood. True if changed.
+
+    ONLY_WIRED leaves a file with no marked line alone; DRY reports the change without writing it.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            before = f.read().splitlines()
+    except OSError:
+        before = []
+    ours = [i for i, line in enumerate(before) if line.rstrip().endswith(MARK)]
+    if only_wired and not ours:
+        return False
+    at = ours[0] if ours else len(before)
+    kept = [line for line in before if not line.rstrip().endswith(MARK)]
+    after = kept[:at] + [line + "  " + MARK for line in lines] + kept[at:]
+    if after == before:
+        return False
+    if dry:
+        return True
+    if not ours:  # the first touch: later rewrites would save a copy that already holds our lines
+        backup(path)
+    write_text(path, "\n".join(after) + "\n" if after else "")
+    return True
+
+
+def statusline_command():
+    return shlex.quote(INSTALLED) + " statusline"
+
+
+def cmd_install(_args):
+    os.makedirs(INSTALL_DIR, mode=0o755, exist_ok=True)
+    if os.path.abspath(__file__) != INSTALLED:
+        shutil.copyfile(os.path.abspath(__file__), INSTALLED)
+    os.chmod(INSTALLED, 0o755)
+    print("installed  %s" % INSTALLED)
+
+    conf = read_json(CLAUDE_SETTINGS)
+    if conf is None and os.path.exists(CLAUDE_SETTINGS):
+        print("skipped    %s is not readable JSON; add the status line by hand" % CLAUDE_SETTINGS)
+    else:
+        conf = conf or {}
+        current = conf.get("statusLine")
+        if isinstance(current, dict) and current.get("command") == statusline_command():
+            print("unchanged  Claude Code status line")
+        elif current:
+            print("skipped    Claude Code already has a status line. To record limits from it, add this line")
+            print("           to your script, fed the same stdin (it prints nothing):  %s" % statusline_command())
+        else:
+            backup(CLAUDE_SETTINGS)
+            conf["statusLine"] = {"type": "command", "command": statusline_command(), "padding": 0}
+            write_json(CLAUDE_SETTINGS, conf, indent=2)
+            print("wired      Claude Code status line, silent  (%s)" % CLAUDE_SETTINGS)
+
+    wired = edit_conf(HOOKS_CONF, ["on status %s hook" % shlex.quote(INSTALLED)])
+    if wired:
+        agtermctl("hooks", "reload")
+    print("%s  agterm status hook  (%s)" % ("wired    " if wired else "unchanged", HOOKS_CONF))
+    fresh = not edit_conf(KEYMAP_CONF, [], only_wired=True, dry=True)  # no marked line there yet
+    if fresh:
+        edit_conf(KEYMAP_CONF, toolbar_commands([], time.time()))
+        agtermctl("keymap", "reload")
+    sync()  # names the commands after the limits, and reloads the keymap when that changed it
+    print("%s  agterm custom command, %s  (%s)" % ("wired    " if fresh else "unchanged", CHORD, KEYMAP_CONF))
+    print("\nTurn on Settings > Interface > Custom commands in agterm to get the title-bar button.")
+    print("Claude limits appear after the next answer in any Claude Code session.")
+
+
+def cmd_uninstall(_args):
+    for path, reload in ((HOOKS_CONF, "hooks"), (KEYMAP_CONF, "keymap")):
+        if edit_conf(path, []):
+            agtermctl(reload, "reload")
+            print("removed    aglimits lines from %s" % path)
+    conf = read_json(CLAUDE_SETTINGS)
+    current = conf.get("statusLine") if conf else None
+    if isinstance(current, dict) and current.get("command") == statusline_command():
+        del conf["statusLine"]
+        write_json(CLAUDE_SETTINGS, conf, indent=2)
+        print("removed    Claude Code status line")
+    shutil.rmtree(CACHE_DIR, ignore_errors=True)
+    shutil.rmtree(INSTALL_DIR, ignore_errors=True)
+    print("removed    %s and %s" % (INSTALL_DIR, CACHE_DIR))
+
+
+COMMANDS = {
+    "show": cmd_show, "hud": cmd_hud, "statusline": cmd_statusline, "hook": cmd_hook,
+    "sync": lambda _args: sync(), "install": cmd_install, "uninstall": cmd_uninstall,
+}
+
+
+def main(argv):
+    name = argv[0] if argv and not argv[0].startswith("-") else "show"
+    if name in ("help", "-h", "--help") or (argv and argv[0] in ("-h", "--help")):
+        print(__doc__.strip())
+        return 0
+    if name not in COMMANDS:
+        print("aglimits: unknown command %r; try `aglimits help`" % name, file=sys.stderr)
+        return 2
+    try:
+        COMMANDS[name](argv[1:] if argv and argv[0] == name else argv)
+    except Exception as error:  # noqa: BLE001 - a hook or status line must never break the agent that runs it
+        if name in ("statusline", "hook", "sync"):
+            return 0
+        print("aglimits: %s" % error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
