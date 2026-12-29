@@ -1,9 +1,9 @@
 #!/usr/bin/python3 -I
-"""aglimits: Claude Code and Codex usage limits (5-hour and weekly) in agterm's title bar.
+"""aglimits: Claude Code and Codex usage limits (5-hour and weekly) in agterm's sidebar.
 
-agterm's Custom commands title-bar button lists the custom commands of keymap.conf in a popover.
-aglimits keeps three of them there: a title, and one per agent whose NAME is its limits, renamed
-when they change. Running any of them, or the chord, opens the details in a HUD panel.
+agterm can dock an HTML page at the bottom of a window's sidebar. aglimits keeps a small table
+there, one bar per limit, and rewrites it when a number changes. The page is static: it runs no
+scripts and loads nothing.
 
 Both sources are local and need no credentials; nothing here talks to the network:
 
@@ -15,14 +15,15 @@ whose reset time has passed is shown as full, since nothing was recorded against
 
 Commands:
   show         print both agents' limits (the default)
-  hud          show the limits and their reset times in an agterm HUD panel over the session
+  panel        open the sidebar panel in every window, for when it was closed
   statusline   Claude Code status line command: record Claude's limits, print nothing
-  hook         `on status` hook for agterm's hooks.conf: a throttled sync
-  sync         rename the popover rows after the current limits
-  install      copy this script next to agterm's config and wire the three entry points
+  hook         hook for agterm's hooks.conf: a throttled sync
+  sync         redraw the panel after the current limits, and open it in new windows
+  install      copy this script next to agterm's config, wire it and open the panel
   uninstall    undo install
 """
 import fcntl
+import html
 import json
 import os
 import re
@@ -46,14 +47,12 @@ CLAUDE_SETTINGS = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.jo
 AGTERM_CONF = os.path.join(HOME, ".config", "agterm")
 INSTALL_DIR = os.path.join(AGTERM_CONF, "aglimits")
 INSTALLED = os.path.join(INSTALL_DIR, "aglimits")
+PAGE = os.path.join(INSTALL_DIR, "panel.html")
 BUNDLED_AGTERMCTL = "/Applications/agterm.app/Contents/MacOS/agtermctl"
 
 SLOTS = (("five_hour", 300), ("seven_day", 10080))
-# key, name, and the name as a popover row label: the popover's font is proportional and "Codex"
-# is one space narrower than "Claude", so its extra space lines the columns up
-NAMES = (("claude", "Claude", "Claude    "), ("codex", "Codex", "Codex     "))
-CHORD = "cmd+shift+u"
-HUD_SECONDS = 12
+NAMES = (("claude", "Claude"), ("codex", "Codex"))
+PANEL_HEIGHT = 102  # points; fits two agents with two limits each
 ACTIVE_THROTTLE = 15  # seconds between syncs caused by `active` status events, one per tool call
 
 
@@ -327,7 +326,7 @@ def scan_rollout(path, fallback_ts, chunk=262144, budget=8 * 1048576):
     return other
 
 
-def find_rollouts(limit=4):
+def find_rollouts(limit=60):
     found = []
     for directory, _dirs, files in os.walk(os.path.join(CODEX_HOME, "sessions")):
         for name in files:
@@ -351,14 +350,13 @@ def load_codex():
     signature = list(files[0])
     if cached.get("signature") == signature:
         return known
-    best = None
-    for mtime_ns, _size, path in files:
-        if best and mtime_ns / 1e9 < best["updated_at"]:
+    best = known
+    for mtime_ns, _size, path in files:  # many may carry no limits: Codex omits them once one ran out
+        if best and mtime_ns / 1e9 < (num(best.get("updated_at")) or 0):
             break  # written before the event already found, so it cannot hold a later one
         snap = scan_rollout(path, mtime_ns / 1e9)
-        if snap and (best is None or snap["updated_at"] > best["updated_at"]):
+        if snap and (best is None or snap["updated_at"] > (num(best.get("updated_at")) or 0)):
             best = snap
-    best = best or known  # the newest sessions carry no limits yet: keep the last known
     try:
         write_json(CODEX_FILE, {"signature": signature, "snap": best})
     except OSError:
@@ -370,15 +368,15 @@ def load_codex():
 
 
 def providers(now):
-    """[{key, name, row, views, updated_at, plan}] for each agent that has limits recorded."""
+    """[{key, name, views, updated_at, plan}] for each agent that has limits recorded."""
     out = []
-    for (key, name, row), snap in zip(NAMES, (load_claude(), load_codex())):
+    for (key, name), snap in zip(NAMES, (load_claude(), load_codex())):
         if not snap or not isinstance(snap.get("windows"), dict):
             continue
         views = [v for v in (view(snap["windows"].get(slot), now) for slot, _ in SLOTS) if v]
         if views:
             out.append({
-                "key": key, "name": name, "row": row, "views": views,
+                "key": key, "name": name, "views": views,
                 "updated_at": num(snap.get("updated_at")), "plan": snap.get("plan") or "",
             })
     return out
@@ -410,28 +408,58 @@ def ago(ts, now):
     return "time unknown" if ts is None else "just now" if now - ts < 60 else span(now - ts) + " ago"
 
 
-# -- title bar
+# -- sidebar panel
 
 
-def toolbar_commands(shown, now):
-    """The keymap.conf lines to keep: a title carrying the chord, then one short row per agent.
+# agterm gives the page its theme as --agterm-* variables
+STYLE = """
+:root{--fg:var(--agterm-foreground,CanvasText);--red:var(--agterm-color-1,#d33);--yellow:var(--agterm-color-3,#b80);
+--green:var(--agterm-color-2,#292)}
+body{margin:0;padding:8px 12px;font:11px/18px ui-monospace,Menlo,monospace;color:var(--fg);
+background:var(--agterm-background,Canvas);cursor:default;-webkit-user-select:none}
+.t{display:grid;grid-template-columns:auto auto minmax(20px,1fr) auto auto;column-gap:8px;white-space:nowrap}
+.r{display:contents}
+.n{font-weight:600}
+.dim{opacity:.55}
+.p,.c{text-align:right}
+.b{--cell:calc((100% + 2px)/10);align-self:center;height:8px;
+background:linear-gradient(var(--tone) 0 0) 0/calc(var(--cell)*var(--cells)) 100% no-repeat,color-mix(in srgb,var(--fg) 16%,transparent);
+-webkit-mask:linear-gradient(90deg,#000 calc(100% - 2px),transparent 0) 0/var(--cell) 100%}
+.p{color:var(--tone)}
+.low .p{font-weight:600}
+.gap{grid-column:1/-1;height:6px}
+@media(max-width:200px){.c{display:none}.t{grid-template-columns:auto auto minmax(20px,1fr) auto}}
+"""
 
-    A row has no chord of its own: the popover prints it beside the name and cuts the name to fit.
-    Reset times stay in the HUD every row opens, except for a limit that is running out.
-    """
-    run = shlex.quote(INSTALLED) + " hud"
-    if not shown:
-        return ['command "Agent limits" %s %s' % (CHORD, run)]
-    lines = ['command "Limits left" %s %s' % (CHORD, run)]
+
+def shade(left):
+    """A CSS color for a percentage: red at 0, yellow at 50, green at 100, blended in between."""
+    if left >= 50:
+        return "color-mix(in oklab,var(--green) %d%%,var(--yellow))" % ((left - 50) * 2)
+    return "color-mix(in oklab,var(--yellow) %d%%,var(--red))" % (left * 2)
+
+
+def panel_html(shown, now):
+    """The panel page. It holds no reading time, so that it changes only when a limit does."""
+    rows = []
     for p in shown:
-        cells = []
-        for v in p["views"]:
-            cell = "%s %d%%" % ("week" if v["label"] == "7d" else v["label"], v["left"])
-            if tone(v["left"]) and v["resets_at"]:
-                cell += " ↻ " + clock(v["resets_at"], now, short=True)
-            cells.append(cell)
-        lines.append('command "%s%s" %s' % (p["row"], "    ".join(cells), run))
-    return lines
+        if rows:
+            rows.append('<div class="gap"></div>')
+        for index, v in enumerate(p["views"]):
+            cells = max(1 if v["left"] else 0, int(round(v["left"] / 10.0)))
+            reset = clock(v["resets_at"], now, short=True) if v["resets_at"] else ""
+            hint = "%s %s: %d%% left, %s" % (p["name"], v["label"], v["left"], "resets " + clock(v["resets_at"], now)
+                                             if v["resets_at"] else "window reset since the last reading")
+            rows.append(
+                '<div class="r%s" style="--cells:%d;--tone:%s" title="%s"><span class="n">%s</span><span class="dim">%s</span>'
+                '<span class="b"></span><span class="p">%d%%</span><span class="c dim">%s</span></div>' % (
+                    " low" if tone(v["left"]) else "", cells, shade(v["left"]),
+                    html.escape(hint), html.escape(p["name"]) if index == 0 else "", html.escape(v["label"]),
+                    v["left"], html.escape(reset)))
+    body = '<div class="t">\n%s\n</div>' % "\n".join(rows) if rows else \
+        '<div class="dim" style="white-space:normal">Send one message in Claude Code and in Codex.</div>'
+    return '<!doctype html>\n<html><head><meta charset="utf-8"><title>Limits left</title><style>%s</style></head>' \
+           '<body>%s</body></html>\n' % (STYLE, body)
 
 
 # -- terminal output
@@ -466,20 +494,6 @@ def table(shown, now, color):
     return "\n".join(rows)
 
 
-def hud_markdown(shown, now):
-    if not shown:
-        return "**Agent limits**\n\nNothing recorded yet: send one message in Claude Code and in Codex."
-    rows = ["**Agent limits**", "", "| | left | resets | read |", "|---|---|---|---|"]
-    for p in shown:
-        for index, v in enumerate(p["views"]):
-            reset = "%s, in %s" % (clock(v["resets_at"], now), span(v["resets_at"] - now)) if v["resets_at"] else "reset"
-            rows.append("| %s | %s **%d%%** | %s | %s |" % (
-                p["name"] if index == 0 else "", v["label"], v["left"], reset,
-                ago(p["updated_at"], now) if index == 0 else "",
-            ))
-    return "\n".join(rows)
-
-
 # ---------------------------------------------------------------- agterm
 
 
@@ -501,13 +515,96 @@ def agtermctl(*args, timeout=4):
     return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
 
 
+def agterm_json(*args):
+    """The `result` of an agtermctl command run with --json, or None."""
+    try:
+        result = json.loads(agtermctl(*args, "--json") or "null")["result"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def find_key(node, key):
+    """The first value of KEY anywhere in a JSON tree."""
+    if isinstance(node, dict):
+        if key in node:
+            return node[key]
+        node = list(node.values())
+    for child in node if isinstance(node, list) else ():
+        found = find_key(child, key)
+        if found is not None:
+            return found
+    return None
+
+
+def open_windows():
+    windows = (agterm_json("window", "list") or {}).get("windows")
+    return [w["id"] for w in windows or [] if w.get("open") and isinstance(w.get("id"), str)]
+
+
+def panel_state(window_id):
+    """Whose panel a window has: "ours", "other", "none", or None when agterm does not say."""
+    tree = agterm_json("tree", "--window", window_id)
+    if tree is None:
+        return None
+    panel = find_key(tree, "sidebarPanel")
+    if not panel:
+        return "none"
+    path = panel.get("file") if isinstance(panel, dict) else None
+    return "ours" if isinstance(path, str) and os.path.realpath(path) == os.path.realpath(PAGE) else "other"
+
+
+def open_panel(window_id):
+    return agtermctl("sidebar", "panel", "open", "--html", PAGE, "--height", str(PANEL_HEIGHT),
+                     "--window", window_id) is not None
+
+
+def installed():
+    try:
+        with open(HOOKS_CONF, encoding="utf-8") as f:
+            return any(line.rstrip().endswith(MARK) for line in f)
+    except OSError:
+        return False
+
+
+def write_page(now):
+    """Rewrite the page after the current limits. True when it changed."""
+    page = panel_html(providers(now), now)
+    try:
+        with open(PAGE, encoding="utf-8") as f:
+            if f.read() == page:
+                return False
+    except OSError:
+        pass
+    write_text(PAGE, page)
+    return True
+
+
 def sync():
-    """Rename the popover rows after the current limits; a keymap.conf install did not wire is left alone."""
+    """Redraw our panels after the current limits, and open one in each window not met before.
+
+    agterm restores a panel with its window but gives none to a new window. A window is offered the
+    panel once, so one the user closed stays closed, and another page's panel is never replaced.
+    """
     now = time.time()
     with locked("sync"):
-        if edit_conf(KEYMAP_CONF, toolbar_commands(providers(now), now), only_wired=True):
-            agtermctl("keymap", "reload")
-        write_json(SYNC_FILE, {"synced_at": now})
+        if not installed():
+            return
+        changed = write_page(now)
+        met = (read_json(SYNC_FILE) or {}).get("windows")
+        met = [w for w in met if isinstance(w, str)] if isinstance(met, list) else []
+        for window_id in open_windows():
+            if window_id in met and not changed:
+                continue
+            state = panel_state(window_id)
+            if state == "ours":
+                if changed:
+                    agtermctl("sidebar", "panel", "reload", "--window", window_id)
+            elif window_id not in met and (state is None or state == "none" and not open_panel(window_id)):
+                continue  # agterm did not answer: try again on the next sync
+            if window_id not in met:
+                met.append(window_id)
+        write_json(SYNC_FILE, {"synced_at": now, "windows": met[-64:]})
 
 
 def sync_detached():
@@ -549,17 +646,14 @@ def cmd_hook(_args):
     sync()
 
 
-def cmd_hud(_args):
-    now = time.time()
-    command = ["session", "hud", "open", hud_markdown(providers(now), now), "--markdown",
-               "--position", "top-right", "--hide-after", str(HUD_SECONDS)]
-    session = os.environ.get("AGT_SESSION_ID") or os.environ.get("AGTERM_SESSION_ID")
-    if session:
-        command += ["--target", session]
-    if os.environ.get("AGT_WINDOW_ID"):
-        command += ["--window", os.environ["AGT_WINDOW_ID"]]
-    if agtermctl(*command) is None:
-        sys.exit("aglimits: could not open the HUD (is agterm running, and the session's overlay slot free?)")
+def cmd_panel(_args):
+    if not installed():
+        sys.exit("aglimits: not installed; run `aglimits install` first")
+    with locked("sync"):
+        write_page(time.time())
+        opened = [open_panel(window_id) for window_id in open_windows()]
+    if not opened or not all(opened):
+        sys.exit("aglimits: could not open the panel in every window (is agterm running?)")
 
 
 # -- install: the entry points are lines in three config files, each marked so that
@@ -578,26 +672,34 @@ def backup(path):
         shutil.copy2(path, saved)
 
 
-def edit_conf(path, lines, only_wired=False, dry=False):
-    """Make LINES the marked lines of an agterm conf file, where the old ones stood. True if changed.
+def drop_backup(path):
+    """Remove our backup of PATH once the file is back to it; one that differs is kept."""
+    saved = path + ".aglimits.bak"
+    try:
+        with open(path, encoding="utf-8") as f, open(saved, encoding="utf-8") as g:
+            now, then = f.read(), g.read()
+        same = now == then or (path == CLAUDE_SETTINGS and json.loads(now) == json.loads(then))
+    except (OSError, ValueError):
+        same = False
+    if same:
+        os.unlink(saved)
+    elif os.path.exists(saved):
+        print("kept       %s (the file has changed since)" % saved)
 
-    ONLY_WIRED leaves a file with no marked line alone; DRY reports the change without writing it.
-    """
+
+def edit_conf(path, lines):
+    """Make LINES the marked lines of an agterm conf file, where the old ones stood. True if changed."""
     try:
         with open(path, encoding="utf-8") as f:
             before = f.read().splitlines()
     except OSError:
         before = []
     ours = [i for i, line in enumerate(before) if line.rstrip().endswith(MARK)]
-    if only_wired and not ours:
-        return False
     at = ours[0] if ours else len(before)
     kept = [line for line in before if not line.rstrip().endswith(MARK)]
     after = kept[:at] + [line + "  " + MARK for line in lines] + kept[at:]
     if after == before:
         return False
-    if dry:
-        return True
     if not ours:  # the first touch: later rewrites would save a copy that already holds our lines
         backup(path)
     write_text(path, "\n".join(after) + "\n" if after else "")
@@ -609,6 +711,8 @@ def statusline_command():
 
 
 def cmd_install(_args):
+    if agtermctl("sidebar", "panel", "open", "--help") is None:
+        sys.exit("aglimits: this agterm has no sidebar panel; update it first (0.48.0 works). Nothing was changed.")
     os.makedirs(INSTALL_DIR, mode=0o755, exist_ok=True)
     if os.path.abspath(__file__) != INSTALLED:
         shutil.copyfile(os.path.abspath(__file__), INSTALLED)
@@ -632,38 +736,53 @@ def cmd_install(_args):
             write_json(CLAUDE_SETTINGS, conf, indent=2)
             print("wired      Claude Code status line, silent  (%s)" % CLAUDE_SETTINGS)
 
-    wired = edit_conf(HOOKS_CONF, ["on status %s hook" % shlex.quote(INSTALLED)])
+    hook = shlex.quote(INSTALLED) + " hook"
+    wired = edit_conf(HOOKS_CONF, ["on status " + hook, "on session.created " + hook])
     if wired:
         agtermctl("hooks", "reload")
-    print("%s  agterm status hook  (%s)" % ("wired    " if wired else "unchanged", HOOKS_CONF))
-    fresh = not edit_conf(KEYMAP_CONF, [], only_wired=True, dry=True)  # no marked line there yet
-    if fresh:
-        edit_conf(KEYMAP_CONF, toolbar_commands([], time.time()))
+    print("%s  agterm hooks  (%s)" % ("wired    " if wired else "unchanged", HOOKS_CONF))
+    if os.path.exists(KEYMAP_CONF) and edit_conf(KEYMAP_CONF, []):
         agtermctl("keymap", "reload")
-    sync()  # names the commands after the limits, and reloads the keymap when that changed it
-    print("%s  agterm custom command, %s  (%s)" % ("wired    " if fresh else "unchanged", CHORD, KEYMAP_CONF))
-    print("\nTurn on Settings > Interface > Custom commands in agterm to get the title-bar button.")
-    print("Claude limits appear after the next answer in any Claude Code session.")
+        print("removed    title-bar commands of an earlier aglimits  (%s)" % KEYMAP_CONF)
+
+    try:
+        os.unlink(SYNC_FILE)  # offer the panel to every window again
+    except OSError:
+        pass
+    sync()
+    states = [panel_state(window_id) for window_id in open_windows()]
+    print("panel      open in %d of %d agterm windows" % (states.count("ours"), len(states)))
+    if "other" in states:
+        print("           A window with another page in its panel was left alone; `%s panel` replaces it."
+              % shlex.quote(INSTALLED))
+    print("\nClaude limits appear after the next answer in any Claude Code session.")
 
 
 def cmd_uninstall(_args):
-    for path, reload in ((HOOKS_CONF, "hooks"), (KEYMAP_CONF, "keymap")):
-        if edit_conf(path, []):
-            agtermctl(reload, "reload")
-            print("removed    aglimits lines from %s" % path)
+    with locked("sync"):  # a sync still running would open the panel again
+        for path, reload in ((HOOKS_CONF, "hooks"), (KEYMAP_CONF, "keymap")):
+            if os.path.exists(path) and edit_conf(path, []):
+                agtermctl(reload, "reload")
+                print("removed    aglimits lines from %s" % path)
+        for window_id in open_windows():
+            if panel_state(window_id) == "ours":
+                agtermctl("sidebar", "panel", "close", "--window", window_id)
+                print("closed     sidebar panel")
     conf = read_json(CLAUDE_SETTINGS)
     current = conf.get("statusLine") if conf else None
     if isinstance(current, dict) and current.get("command") == statusline_command():
         del conf["statusLine"]
         write_json(CLAUDE_SETTINGS, conf, indent=2)
         print("removed    Claude Code status line")
+    for path in (HOOKS_CONF, KEYMAP_CONF, CLAUDE_SETTINGS):
+        drop_backup(path)
     shutil.rmtree(CACHE_DIR, ignore_errors=True)
     shutil.rmtree(INSTALL_DIR, ignore_errors=True)
     print("removed    %s and %s" % (INSTALL_DIR, CACHE_DIR))
 
 
 COMMANDS = {
-    "show": cmd_show, "hud": cmd_hud, "statusline": cmd_statusline, "hook": cmd_hook,
+    "show": cmd_show, "panel": cmd_panel, "statusline": cmd_statusline, "hook": cmd_hook,
     "sync": lambda _args: sync(), "install": cmd_install, "uninstall": cmd_uninstall,
 }
 
