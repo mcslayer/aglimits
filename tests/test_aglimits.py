@@ -1,6 +1,8 @@
 """Tests for aglimits. Run: /usr/bin/python3 -I tests/test_aglimits.py"""
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -54,10 +56,9 @@ class Base(unittest.TestCase):
         return path
 
     def provider(self, key, five, week, five_reset=NOW + 3600, week_reset=NOW + 300000):
-        name, row = {n[0]: n[1:] for n in self.m.NAMES}[key]
         windows = [{"used": 100 - five, "resets_at": five_reset, "minutes": 300},
                    {"used": 100 - week, "resets_at": week_reset, "minutes": 10080}]
-        return {"key": key, "name": name, "row": row, "updated_at": NOW, "plan": "",
+        return {"key": key, "name": dict(self.m.NAMES)[key], "updated_at": NOW, "plan": "",
                 "views": [self.m.view(w, NOW) for w in windows]}
 
 
@@ -191,6 +192,12 @@ class CodexRollouts(Base):
         self.rollout("b", ['{"type":"session_meta","payload":{}}'], NOW)
         self.assertEqual(self.m.load_codex()["windows"]["five_hour"]["used"], 25.0)
 
+    def test_looks_past_many_sessions_without_limits(self):
+        self.rollout("a", [codex_line("2027-01-15T08:00:00.000Z", self.FIVE)], NOW)
+        for i in range(12):
+            self.rollout("b%d" % i, ['{"type":"session_meta","payload":{}}'], NOW + 10 + i)
+        self.assertEqual(self.m.load_codex()["windows"]["five_hour"]["used"], 25.0)
+
     def test_no_codex_at_all(self):
         self.assertIsNone(self.m.load_codex())
 
@@ -207,46 +214,90 @@ class Rendering(Base):
         self.assertIsNone(self.m.view({"used": 80, "resets_at": NOW - 1, "minutes": 300}, NOW)["resets_at"])
         self.assertIsNone(self.m.view({"used": "80"}, NOW))
 
-    def test_table_and_hud_show_every_window_with_its_reset(self):
+    def test_table_shows_every_window_with_its_reset(self):
         shown = [self.provider("claude", 75, 70), self.provider("codex", 8, 100, NOW + 600, NOW - 5)]
         table = self.m.table(shown, NOW, color=False)
         self.assertIn("75% left", table)
         self.assertIn("  8%% left  resets %s (in 10m)" % self.m.clock(NOW + 600, NOW), table)
         self.assertIn("window reset since the last reading", table)
         self.assertNotIn("\033", table)
-        hud = self.m.hud_markdown(shown, NOW)
-        self.assertIn("| Claude | 5h **75%** |", hud)
-        self.assertIn("| 7d **100%** | reset |", hud)
         self.assertIn("No limits recorded yet", self.m.table([], NOW, color=False))
 
 
-class Toolbar(Base):
-    def test_title_with_the_chord_then_one_aligned_row_per_agent(self):
-        self.m.INSTALLED = "/x/aglimits"
-        lines = self.m.toolbar_commands([self.provider("claude", 75, 70), self.provider("codex", 94, 38)], NOW)
-        self.assertEqual(lines, [
-            'command "Limits left" cmd+shift+u /x/aglimits hud',
-            'command "Claude    5h 75%    week 70%" /x/aglimits hud',
-            'command "Codex     5h 94%    week 38%" /x/aglimits hud',
-        ])
+class Panel(Base):
+    def setUp(self):
+        super().setUp()
+        self.m.PAGE = os.path.join(self.tmp.name, "panel.html")
+        self.m.HOOKS_CONF = os.path.join(self.tmp.name, "hooks.conf")
+        with open(self.m.HOOKS_CONF, "w") as f:
+            f.write("on status x hook  # aglimits\n")
+        self.panels, self.calls = {"W1": None}, []
+        self.m.agtermctl = self.agtermctl
 
-    def test_reset_is_shown_only_for_a_limit_running_out(self):
-        self.m.INSTALLED = "/x/aglimits"
-        line = self.m.toolbar_commands([self.provider("codex", 8, 100, NOW + 3600, NOW - 5)], NOW)[1]
-        self.assertEqual(line, 'command "Codex     5h 8%% ↻ %s    week 100%%" /x/aglimits hud'
-                         % self.m.clock(NOW + 3600, NOW, short=True))
+    def agtermctl(self, *args, **_kw):
+        """A stand-in for agterm: windows and the file each one's panel shows."""
+        if args[:2] == ("window", "list"):
+            return json.dumps({"result": {"windows": [{"id": w, "open": True} for w in self.panels]}})
+        window = args[args.index("--window") + 1]
+        if args[0] == "tree":
+            path = self.panels[window]
+            return json.dumps({"result": {"tree": {"sidebarPanel": {"file": path}} if path else {}}})
+        self.calls.append((args[2], window))
+        if args[2] == "open":
+            self.panels[window] = args[args.index("--html") + 1]
+        return "ok"
 
-    def test_rows_are_short_enough_for_the_popover_and_stay_inside_their_quotes(self):
-        shown = [self.provider("claude", 100, 100), self.provider("codex", 1, 2)]
-        for line in self.m.toolbar_commands(shown, NOW):
-            name = line.split('"')[1]
-            self.assertEqual(line.count('"'), 2)
-            self.assertLessEqual(len(name), 40, name)  # 40 fit without a chord; 30 beside one
-        self.assertLessEqual(len(self.m.toolbar_commands(shown, NOW)[0].split('"')[1]), 30)
+    def set_limits(self, five):
+        self.m.providers = lambda now: [self.provider("claude", five, 70)]
 
-    def test_plain_command_when_there_is_nothing_to_show(self):
-        self.m.INSTALLED = "/x/aglimits"
-        self.assertEqual(self.m.toolbar_commands([], NOW), ['command "Agent limits" cmd+shift+u /x/aglimits hud'])
+    def sync(self):
+        self.calls = []
+        self.m.sync()
+        return self.calls
+
+    def test_page_shows_every_limit_and_marks_those_running_out(self):
+        page = self.m.panel_html([self.provider("claude", 75, 70), self.provider("codex", 8, 100, NOW + 600, NOW - 5)], NOW)
+        self.assertEqual(page.count('<div class="r'), 4)
+        self.assertEqual(page.count('class="r low"'), 1)
+        self.assertIn('style="--cells:1;--tone:color-mix(in oklab,var(--yellow) 16%,var(--red))"', page)
+        self.assertIn(self.m.clock(NOW + 600, NOW), page)
+        self.assertIn("Send one message", self.m.panel_html([], NOW))
+
+    def test_shade_runs_from_red_through_yellow_to_green(self):
+        self.assertIn("var(--yellow) 0%,var(--red)", self.m.shade(0))
+        self.assertIn("var(--yellow) 98%,var(--red)", self.m.shade(49))
+        self.assertIn("var(--green) 0%,var(--yellow)", self.m.shade(50))
+        self.assertIn("var(--green) 100%,var(--yellow)", self.m.shade(100))
+
+    def test_page_runs_nothing_and_loads_nothing(self):
+        page = self.m.panel_html([self.provider("claude", 5, 70)], NOW)
+        for risky in ("<script", "http", "url(", "@import", "src="):
+            self.assertNotIn(risky, page)
+
+    def test_opens_once_then_reloads_only_on_a_change(self):
+        self.set_limits(75)
+        self.assertEqual(self.sync(), [("open", "W1")])
+        self.assertEqual(self.sync(), [])
+        self.set_limits(60)
+        self.assertEqual(self.sync(), [("reload", "W1")])
+
+    def test_new_window_gets_the_panel_and_a_closed_one_stays_closed(self):
+        self.set_limits(75)
+        self.sync()
+        self.panels = {"W1": None, "W2": None}  # the user closed the first
+        self.set_limits(60)
+        self.assertEqual(self.sync(), [("open", "W2")])
+
+    def test_panel_of_another_page_is_left_alone(self):
+        self.set_limits(75)
+        self.panels = {"W1": "/x/other.html"}
+        self.assertEqual(self.sync(), [])
+
+    def test_does_nothing_once_uninstalled(self):
+        os.unlink(self.m.HOOKS_CONF)
+        self.set_limits(75)
+        self.assertEqual(self.sync(), [])
+        self.assertFalse(os.path.exists(self.m.PAGE))
 
 
 class Install(Base):
@@ -272,11 +323,9 @@ class Install(Base):
         path = os.path.join(self.tmp.name, "keymap.conf")
         with open(path, "w") as f:
             f.write('command "A" ./a\ncommand "old" x  # aglimits\ncommand "Z" ./z\n')
-        self.assertTrue(self.m.edit_conf(path, ['command "one" x', 'command "two" x'], only_wired=True))
+        self.assertTrue(self.m.edit_conf(path, ['command "one" x', 'command "two" x']))
         self.assertEqual(self.read(path), 'command "A" ./a\ncommand "one" x  # aglimits\n'
                                           'command "two" x  # aglimits\ncommand "Z" ./z\n')
-        self.assertTrue(self.m.edit_conf(path, ['command "one" x'], dry=True))
-        self.assertIn('"two"', self.read(path))
 
     def test_backup_is_the_file_before_our_first_line_or_none_for_a_file_we_created(self):
         mine, theirs = os.path.join(self.tmp.name, "new.conf"), os.path.join(self.tmp.name, "old.conf")
@@ -284,18 +333,22 @@ class Install(Base):
             f.write("map cmd+k x\n")
         for path in (mine, theirs):
             self.m.edit_conf(path, ['command "one" x'])
-            self.m.edit_conf(path, ['command "two" x'], only_wired=True)
+            self.m.edit_conf(path, ['command "two" x'])
         self.assertFalse(os.path.exists(mine + ".aglimits.bak"))
         self.assertEqual(self.read(theirs + ".aglimits.bak"), "map cmd+k x\n")
 
-    def test_unwired_file_is_left_alone(self):
-        path = os.path.join(self.tmp.name, "keymap.conf")
-        with open(path, "w") as f:
-            f.write('command "A" ./a\n')
-        self.assertFalse(self.m.edit_conf(path, ['command "one" x'], only_wired=True))
-        self.assertFalse(self.m.edit_conf(os.path.join(self.tmp.name, "absent.conf"), ["x"], only_wired=True))
-        self.assertEqual(self.read(path), 'command "A" ./a\n')
-        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "absent.conf")))
+    def test_backup_is_dropped_only_when_the_file_is_back_to_it(self):
+        path = os.path.join(self.tmp.name, "hooks.conf")
+        for extra, kept in (("", False), ("on status ./new.sh\n", True)):
+            with open(path, "w") as f:
+                f.write("# header\n")
+            self.m.edit_conf(path, ["on status x"])
+            with open(path, "a") as f:
+                f.write(extra)
+            self.m.edit_conf(path, [])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.m.drop_backup(path)
+            self.assertEqual(os.path.exists(path + ".aglimits.bak"), kept)
 
 
 if __name__ == "__main__":
